@@ -1,0 +1,68 @@
+version: '3.8'
+networks:
+  sem_net: {}
+  dokploy-network:
+    external: true
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: semaphore
+      POSTGRES_USER: semaphore
+      POSTGRES_PASSWORD: change_me_strong
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    expose:
+      - '5432'
+    networks:
+      - sem_net
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} -h 127.0.0.1 -p 5432
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  semaphore:
+    image: semaphoreui/semaphore:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SEMAPHORE_DB_DIALECT: postgres
+      SEMAPHORE_DB_HOST: db
+      SEMAPHORE_DB_PORT: '5432'
+      SEMAPHORE_DB_NAME: semaphore
+      SEMAPHORE_DB_USER: semaphore
+      SEMAPHORE_DB_PASS: change_me_strong
+      SEMAPHORE_ADMIN: admin
+      SEMAPHORE_ADMIN_PASSWORD: Set_Strong_Admin_Pass
+      SEMAPHORE_ADMIN_NAME: Maks
+      SEMAPHORE_ADMIN_EMAIL: admin@yarovoihub.tech
+    volumes:
+      - semaphore_data:/etc/semaphore
+      - /srv/ansible:/project:rw
+      - /home/mozbg/.ssh:/root/.ssh:ro
+    expose:
+      - '3000'
+    networks:
+      - sem_net
+      - dokploy-network
+    labels:
+      - traefik.docker.network=dokploy-network
+      - traefik.http.routers.yarovoihubtech-semaphore-mhljok-1-web.rule=Host(`semaphore.yarovoihub.tech`)
+      - traefik.http.routers.yarovoihubtech-semaphore-mhljok-1-web.entrypoints=web
+      - traefik.http.services.yarovoihubtech-semaphore-mhljok-1-web.loadbalancer.server.port=3000
+      - traefik.http.routers.yarovoihubtech-semaphore-mhljok-1-web.service=yarovoihubtech-semaphore-mhljok-1-web
+      - traefik.http.routers.yarovoihubtech-semaphore-mhljok-1-web.middlewares=redirect-to-https@file
+      - traefik.http.routers.yarovoihubtech-semaphore-mhljok-1-websecure.rule=Host(`semaphore.yarovoihub.tech`)
+      - traefik.http.routers.yarovoihubtech-semaphore-mhljok-1-websecure.entrypoints=websecure
+      - traefik.http.services.yarovoihubtech-semaphore-mhljok-1-websecure.loadbalancer.server.port=3000
+      - traefik.http.routers.yarovoihubtech-semaphore-mhljok-1-websecure.service=yarovoihubtech-semaphore-mhljok-1-websecure
+      - traefik.http.routers.yarovoihubtech-semaphore-mhljok-1-websecure.tls.certresolver=letsencrypt
+      - traefik.enable=true
+volumes:
+  db_data: null
+  semaphore_data: null

@@ -1,0 +1,38 @@
+# /etc/dokploy/traefik/traefik.yml
+global:
+  sendAnonymousUsage: false
+
+providers:
+  docker:
+    exposedByDefault: false
+    watch: true
+    network: dokploy-network        # важная сеть Dokploy
+  file:
+    directory: /etc/dokploy/traefik/dynamic
+    watch: true
+
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+          permanent: true
+  websecure:
+    address: ":443"
+    http3:
+      advertisedPort: 443
+
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: admin@yarovoihub.tech
+      storage: /etc/dokploy/traefik/dynamic/acme.json
+      dnsChallenge:
+        provider: cloudflare          # ACME DNS-01 через Cloudflare
+        resolvers:
+          - "1.1.1.1:53"
+          - "8.8.8.8:53"
+        delayBeforeCheck: 0
