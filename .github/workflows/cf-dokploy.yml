@@ -1,0 +1,35 @@
+name: CF DNS + Dokploy Domain
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/cf-dokploy.yml'
+      - 'scripts/deploy_dns_and_domain.sh'
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Run DNS + Dokploy domain provisioning
+        env:
+          # Secrets (обязательны)
+          CF_API_TOKEN:        ${{ secrets.CF_API_TOKEN }}
+          CF_ZONE_ID:          ${{ secrets.CF_ZONE_ID }}
+          SERVER_PUBLIC_IP:    ${{ secrets.SERVER_PUBLIC_IP }}
+          DOKPLOY_URL:         ${{ secrets.DOKPLOY_URL }}
+          DOKPLOY_TOKEN:       ${{ secrets.DOKPLOY_TOKEN }}
+          DOKPLOY_COMPOSE_ID:  ${{ secrets.DOKPLOY_COMPOSE_ID }}
+          DOKPLOY_SERVICE_NAME:${{ secrets.DOKPLOY_SERVICE_NAME }}
+
+          # Несекретные значения — из Repository variables
+          CONTAINER_PORT:      ${{ vars.CONTAINER_PORT }}
+          CF_RECORD_NAME:      ${{ vars.CF_RECORD_NAME }}
+        run: |
+          chmod +x scripts/deploy_dns_and_domain.sh
+          ./scripts/deploy_dns_and_domain.sh
