@@ -1,35 +1,132 @@
-name: CF DNS + Dokploy Domain
+name: CF DNS + Dokploy Domain (flip proxy after LE)
 
 on:
   workflow_dispatch:
+  # optionally: auto-run when you edit this workflow
   push:
     paths:
       - '.github/workflows/cf-dokploy.yml'
-      - 'scripts/deploy_dns_and_domain.sh'
 
 jobs:
   provision:
     runs-on: ubuntu-latest
+    env:
+      # Несекретные параметры из Repository Variables (Settings → Secrets and variables → Variables)
+      CONTAINER_PORT: ${{ vars.CONTAINER_PORT }}        # напр., 3000
+      CF_RECORD_NAME: ${{ vars.CF_RECORD_NAME }}        # напр., semaphore.yarovoihub.tech
+
+      # Секреты (Settings → Secrets and variables → Actions → Secrets)
+      CF_API_TOKEN:       ${{ secrets.CF_API_TOKEN }}   # Cloudflare API Token (Zone.DNS:Edit)
+      CF_ZONE_ID:         ${{ secrets.CF_ZONE_ID }}     # Zone ID
+      SERVER_PUBLIC_IP:   ${{ secrets.SERVER_PUBLIC_IP }}  # 89.169.44.96
+      DOKPLOY_URL:        ${{ secrets.DOKPLOY_URL }}    # http://89.169.44.96:3000  (позже https://dokploy.yarovoihub.tech)
+      DOKPLOY_TOKEN:      ${{ secrets.DOKPLOY_TOKEN }}  # Dokploy API token
+      DOKPLOY_COMPOSE_ID: ${{ secrets.DOKPLOY_COMPOSE_ID }} # OQ9Cw9oXJJaV1IJK6wu5
+      DOKPLOY_SERVICE_NAME: ${{ secrets.DOKPLOY_SERVICE_NAME }} # semaphore
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
-
-      - name: Run DNS + Dokploy domain provisioning
-        env:
-          # Secrets (обязательны)
-          CF_API_TOKEN:        ${{ secrets.CF_API_TOKEN }}
-          CF_ZONE_ID:          ${{ secrets.CF_ZONE_ID }}
-          SERVER_PUBLIC_IP:    ${{ secrets.SERVER_PUBLIC_IP }}
-          DOKPLOY_URL:         ${{ secrets.DOKPLOY_URL }}
-          DOKPLOY_TOKEN:       ${{ secrets.DOKPLOY_TOKEN }}
-          DOKPLOY_COMPOSE_ID:  ${{ secrets.DOKPLOY_COMPOSE_ID }}
-          DOKPLOY_SERVICE_NAME:${{ secrets.DOKPLOY_SERVICE_NAME }}
-
-          # Несекретные значения — из Repository variables
-          CONTAINER_PORT:      ${{ vars.CONTAINER_PORT }}
-          CF_RECORD_NAME:      ${{ vars.CF_RECORD_NAME }}
+      - name: Install jq & curl
         run: |
-          chmod +x scripts/deploy_dns_and_domain.sh
-          ./scripts/deploy_dns_and_domain.sh
+          sudo apt-get update
+          sudo apt-get install -y jq curl
+
+      - name: Upsert A record (proxied=false)
+        id: cf_upsert_unproxied
+        run: |
+          set -euo pipefail
+          CF_API="https://api.cloudflare.com/client/v4"
+          HDRS=(-H "Authorization: Bearer ${CF_API_TOKEN}" -H "Content-Type: application/json")
+
+          echo "Looking up existing A record for ${CF_RECORD_NAME}…"
+          LIST=$(curl -sS "${CF_API}/zones/${CF_ZONE_ID}/dns_records?type=A&name=${CF_RECORD_NAME}" "${HDRS[@]}")
+          REC_ID=$(echo "$LIST" | jq -r '.result[0].id // empty')
+
+          PAYLOAD=$(jq -n --arg name "$CF_RECORD_NAME" --arg ip "$SERVER_PUBLIC_IP" \
+                      '{type:"A", name:$name, content:$ip, ttl:120, proxied:false}')
+
+          if [ -z "$REC_ID" ]; then
+            echo "Creating A record (proxied=false)…"
+            curl -sS -X POST "${CF_API}/zones/${CF_ZONE_ID}/dns_records" "${HDRS[@]}" --data "$PAYLOAD" | jq -r .
+          else
+            echo "Updating A record ${REC_ID} (proxied=false)…"
+            curl -sS -X PUT  "${CF_API}/zones/${CF_ZONE_ID}/dns_records/${REC_ID}" "${HDRS[@]}" --data "$PAYLOAD" | jq -r .
+          fi
+        # Cloudflare create/update DNS record API. 
+        # POST /zones/:zone_id/dns_records, PUT /zones/:zone_id/dns_records/:id
+        # Поле "proxied" задаёт режим проксирования. 
+        # Документация: developers.cloudflare.com/api/resources/dns/... 
+        # (будет по ссылкам в цитатах к ответу)
+
+      - name: Wait until DNS resolves to origin IP
+        run: |
+          set -euo pipefail
+          echo "Waiting DNS for ${CF_RECORD_NAME} -> ${SERVER_PUBLIC_IP}…"
+          for i in $(seq 1 30); do
+            # DoH JSON (Cloudflare) — удобно парсить jq
+            ip=$(curl -sS -H 'accept: application/dns-json' \
+                 "https://cloudflare-dns.com/dns-query?name=${CF_RECORD_NAME}&type=A" \
+                 | jq -r '.Answer[0].data // empty' || true)
+            if [ "$ip" = "$SERVER_PUBLIC_IP" ]; then
+              echo "DNS OK"
+              exit 0
+            fi
+            echo "Not yet (${ip:-no-answer}), retry in 10s…"
+            sleep 10
+          done
+          echo "DNS did not propagate in time"; exit 1
+        # Используем DoH JSON endpoint Cloudflare для проверки A-записи.
+        # developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/
+
+      - name: Create/ensure Dokploy domain (Let’s Encrypt)
+        run: |
+          set -euo pipefail
+          BODY=$(jq -n \
+            --arg host "$CF_RECORD_NAME" \
+            --arg composeId "$DOKPLOY_COMPOSE_ID" \
+            --arg serviceName "$DOKPLOY_SERVICE_NAME" \
+            --argjson port "$CONTAINER_PORT" \
+            '{host:$host, path:"/", port:$port, https:true, certificateType:"letsencrypt",
+              composeId:$composeId, serviceName:$serviceName, domainType:"compose"}')
+
+          echo "Calling Dokploy domain.create for ${CF_RECORD_NAME} (port ${CONTAINER_PORT})…"
+          curl -sS -X POST "${DOKPLOY_URL%/}/api/domain.create" \
+            -H "Authorization: Bearer ${DOKPLOY_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$BODY" | jq -r .
+        # Документация API Dokploy: /api/domain.create, есть также /api/domain.byComposeId для проверки.
+        # docs.dokploy.com → API → Domain. 
+
+      - name: Wait until HTTPS is reachable (Let’s Encrypt ready)
+        run: |
+          set -euo pipefail
+          echo "Waiting for HTTPS on https://${CF_RECORD_NAME} …"
+          for i in $(seq 1 30); do
+            if curl -sS --fail --connect-timeout 5 --max-time 10 -I "https://${CF_RECORD_NAME}" >/dev/null; then
+              echo "HTTPS reachable."
+              exit 0
+            fi
+            echo "Not ready yet, retry in 10s…"
+            sleep 10
+          done
+          echo "HTTPS did not become ready in time"; exit 1
+
+      - name: Flip Cloudflare proxy to proxied=true (orange cloud)
+        run: |
+          set -euo pipefail
+          CF_API="https://api.cloudflare.com/client/v4"
+          HDRS=(-H "Authorization: Bearer ${CF_API_TOKEN}" -H "Content-Type: application/json")
+
+          echo "Fetching record id for ${CF_RECORD_NAME}…"
+          LIST=$(curl -sS "${CF_API}/zones/${CF_ZONE_ID}/dns_records?type=A&name=${CF_RECORD_NAME}" "${HDRS[@]}")
+          REC_ID=$(echo "$LIST" | jq -r '.result[0].id')
+
+          PAYLOAD=$(jq -n --arg name "$CF_RECORD_NAME" --arg ip "$SERVER_PUBLIC_IP" \
+                      '{type:"A", name:$name, content:$ip, ttl:120, proxied:true}')
+
+          echo "Enabling proxy on record ${REC_ID}…"
+          curl -sS -X PUT "${CF_API}/zones/${CF_ZONE_ID}/dns_records/${REC_ID}" "${HDRS[@]}" --data "$PAYLOAD" | jq -r .
+        # Включение прокси — тот же endpoint обновления записи с proxied:true.
+        # Cloudflare DNS Records API (update). 
